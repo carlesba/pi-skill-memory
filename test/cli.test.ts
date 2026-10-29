@@ -1,5 +1,5 @@
 import { strict as assert } from "node:assert";
-import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -8,6 +8,7 @@ import { resolveConfig } from "../src/config.ts";
 import { loadProposalState } from "../src/proposal-state.ts";
 import { readProposals } from "../src/proposals.ts";
 import type { QueuedJob } from "../src/writer/job.ts";
+import { lockPath } from "../src/writer/lock.ts";
 
 const PROPOSALS = `## 2026-10-09 proposal:react-code
 
@@ -36,6 +37,7 @@ function fixture(options: { fzf?: boolean; bat?: boolean; comment?: string | nul
   writeFileSync(join(skillDir, "SKILL.md"), "---\nname: react-code\ndescription: React\n---\n\n# React code\n\n## Styling\n\nStyle.\n\n## Providers and memo\n\nProviders and useMemo on a provider value.\n");
   const jobs: QueuedJob[] = [];
   const fzfRuns: { args: string[]; input: string }[] = [];
+  const waitingCards: { args: string[]; input: string; closed: boolean }[] = [];
   const keys = [...(options.keys ?? [])];
   const deps: CliDeps = {
     config,
@@ -54,9 +56,16 @@ function fixture(options: { fzf?: boolean; bat?: boolean; comment?: string | nul
       fzfRuns.push({ args, input });
       return `${keys.shift() ?? "q"}\n`;
     },
+    openFzf: (args, input) => {
+      const card = { args, input, closed: false };
+      waitingCards.push(card);
+      return async () => {
+        card.closed = true;
+      };
+    },
   };
   const ids = readProposals(config.dir).map((proposal) => proposal.id);
-  return { deps, config, jobs, fzfRuns, ids };
+  return { deps, config, jobs, fzfRuns, waitingCards, ids };
 }
 
 test("list prints one tab-separated row per pending proposal with its id first", async () => {
@@ -109,6 +118,34 @@ test("discard removes the entry and omit snoozes it, and both leave a header mes
   await runCli(["omit", ids[0]!], deps);
   assert.equal(loadProposalState(config.stateDir).proposals[ids[0]!]!.snoozedUntil, "2025-03-02T12:00:00.000Z");
   assert.match(listLines(config, deps.now())[0]!, /\[omitted\]$/);
+});
+
+test("review replaces the actions with what it waits for while a background job holds the lock", async () => {
+  const { deps, config, fzfRuns, waitingCards, ids } = fixture({ keys: ["d", "q"] });
+  writeFileSync(lockPath(config.dir), JSON.stringify({ pid: process.pid, ts: new Date().toISOString(), token: "writer", holder: "the memory writer" }));
+  deps.openFzf = (args, input) => {
+    const card = { args, input, closed: false };
+    waitingCards.push(card);
+    rmSync(lockPath(config.dir));
+    return async () => {
+      card.closed = true;
+    };
+  };
+  const result = await runCli(["review"], deps);
+  assert.equal(result.stdout, "Reviewed proposals: discarded 1.\n");
+  assert.equal(waitingCards.length, 1);
+  assert.equal(waitingCards[0]!.input, "wait\t⏳ Waiting for the memory writer to finish before discarding…\n");
+  assert.equal(waitingCards[0]!.closed, true);
+  assert.ok(waitingCards[0]!.args.some((arg) => arg.startsWith("--preview=")));
+  assert.ok(!waitingCards[0]!.args.some((arg) => arg.includes("print(")));
+  assert.equal(fzfRuns.length, 2);
+  assert.deepEqual(readProposals(config.dir).map((proposal) => proposal.id), [ids[1]]);
+});
+
+test("review discards without a waiting card when the lock is free", async () => {
+  const { deps, waitingCards } = fixture({ keys: ["d", "q"] });
+  await runCli(["review"], deps);
+  assert.equal(waitingCards.length, 0);
 });
 
 test("an unknown id fails with a message and a non-zero code", async () => {

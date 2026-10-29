@@ -163,6 +163,6 @@ export function discardProposal(dir: string, proposal: Proposal, options: Discar
   return withLock(
     dir,
     async () => removeProposals(dir, [proposal.id], { autoCommit: options.autoCommit, git: options.git, message: discardMessage(proposal) }),
-    options.lock,
+    { holder: "another proposal discard", ...options.lock },
   );
 }

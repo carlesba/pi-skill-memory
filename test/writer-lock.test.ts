@@ -4,7 +4,7 @@ import { spawn } from "node:child_process";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import { acquireLock, LOCK_HEARTBEAT_MS, LOCK_STALE_MS, lockPath, LockTimeoutError, withLock } from "../src/writer/lock.ts";
+import { acquireLock, LOCK_HEARTBEAT_MS, LOCK_STALE_MS, lockPath, LockTimeoutError, UNKNOWN_HOLDER, withLock } from "../src/writer/lock.ts";
 
 const fast = { pollMs: 5 };
 
@@ -130,4 +130,18 @@ test("two writer processes serialize on the lock file", async () => {
     });
   assert.deepEqual(await Promise.all([run(), run()]), [0, 0]);
   assert.equal(readFileSync(log, "utf8"), "start\nend\nstart\nend\n");
+});
+
+test("a waiter hears once who holds the lock, and a lock without a holder is a background job", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "psm-lock-holder-"));
+  const heard: string[] = [];
+  const release = await acquireLock(dir, { holder: "the memory writer" });
+  const waiting = acquireLock(dir, { pollMs: 5, onWait: (holder) => heard.push(holder) });
+  await new Promise((resolve) => setTimeout(resolve, 40));
+  release();
+  (await waiting)();
+  assert.deepEqual(heard, ["the memory writer"]);
+  writeFileSync(lockPath(dir), JSON.stringify({ pid: process.pid, ts: new Date().toISOString(), token: "old" }));
+  await assert.rejects(acquireLock(dir, { pollMs: 5, timeoutMs: 20, onWait: (holder) => heard.push(holder) }), LockTimeoutError);
+  assert.deepEqual(heard, ["the memory writer", UNKNOWN_HOLDER]);
 });

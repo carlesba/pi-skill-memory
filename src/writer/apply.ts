@@ -215,7 +215,7 @@ export async function runApply(job: ApplyJob, deps: ApplyDeps): Promise<ApplyRun
       }
       return outcomes;
     },
-    deps.lock,
+    { holder: "the proposal apply job", ...deps.lock },
   );
   updateProposalState(config.stateDir, (state) => {
     for (const outcome of skills) {

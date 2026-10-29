@@ -63,7 +63,7 @@ export async function runJob(jobFile: string, deps: RunJobDeps = {}): Promise<Ru
       if (result.rejected.length > 0) completed.rejected = result.rejected;
       appendRun(stateDir, completed);
       return completed;
-    }, deps.lock);
+    }, { holder: "the memory writer", ...deps.lock });
   } catch (error) {
     record = { ts: new Date().toISOString(), session, outcome: "failed", topics: [], error: errorMessage(error),
       trigger: job.trigger ?? "shutdown", ...(job.endEntryId ? { endEntryId: job.endEntryId } : {}) };

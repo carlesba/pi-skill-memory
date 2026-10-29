@@ -1,5 +1,5 @@
 import { parseRedescribeArgs, redescribe } from "./writer/redescribe.ts";
-import { spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { join, relative, resolve } from "node:path";
@@ -29,6 +29,7 @@ export interface CliDeps {
   enqueue: (job: QueuedJob) => { runner: string; jobFile: string };
   editComment: (initial: string, skill: string) => string | null;
   runFzf: (args: string[], input: string) => string;
+  openFzf: (args: string[], input: string) => () => Promise<void>;
   terminalRows: () => number;
 }
 
@@ -173,12 +174,25 @@ export function cardArgs(input: { packageRoot: string; preview: string; id: stri
   ];
 }
 
+export function waitingLine(holder: string): string {
+  return `wait\t⏳ Waiting for ${holder} to finish before discarding…\n`;
+}
+
+export function waitingArgs(card: Parameters<typeof cardArgs>[0]): string[] {
+  return [
+    ...cardArgs(card).filter((arg) => !arg.startsWith("--bind=") && !arg.startsWith("--header=")),
+    `--header=${card.message === "" ? " " : card.message}`,
+    "--no-mouse",
+    "--bind=esc:ignore,ctrl-c:ignore,ctrl-g:ignore,ctrl-q:ignore,enter:ignore",
+  ];
+}
+
 export function parseChoice(output: string): ReviewChoice {
   const key = output.split("\n")[0]?.split("\t")[0]?.trim() ?? "";
   return REVIEW_ACTIONS.find((action) => action.key === key)?.choice ?? "quit";
 }
 
-async function act(choice: Exclude<ReviewChoice, "skip" | "quit">, proposal: Proposal, deps: CliDeps): Promise<string> {
+async function act(choice: Exclude<ReviewChoice, "skip" | "quit">, proposal: Proposal, deps: CliDeps, onWait?: (holder: string) => void): Promise<string> {
   const { config } = deps;
   if (choice === "apply") {
     const note = loadProposalState(config.stateDir).proposals[proposal.id];
@@ -207,7 +221,7 @@ async function act(choice: Exclude<ReviewChoice, "skip" | "quit">, proposal: Pro
     return edited.trim() === "" ? `Cleared the comment on ${proposal.skill}.` : `Saved the comment on ${proposal.skill}.`;
   }
   if (choice === "discard") {
-    await discardProposal(config.dir, proposal, { autoCommit: config.autoCommit, lock: { timeoutMs: DISCARD_LOCK_TIMEOUT_MS } });
+    await discardProposal(config.dir, proposal, { autoCommit: config.autoCommit, lock: { timeoutMs: DISCARD_LOCK_TIMEOUT_MS, onWait } });
     updateProposalState(config.stateDir, (state) => {
       delete state.proposals[proposal.id];
     });
@@ -228,10 +242,8 @@ export async function review(deps: CliDeps): Promise<string> {
   for (let index = 0; index < queue.length; index++) {
     const proposal = readProposals(config.dir).find((candidate) => candidate.id === queue[index]);
     if (!proposal) continue;
-    const output = deps.runFzf(
-      cardArgs({ packageRoot: deps.packageRoot, preview, id: proposal.id, position: index + 1, total: queue.length, skill: proposal.skill, message, rows: deps.terminalRows() }),
-      actionLines(),
-    );
+    const card = { packageRoot: deps.packageRoot, preview, id: proposal.id, position: index + 1, total: queue.length, skill: proposal.skill, message, rows: deps.terminalRows() };
+    const output = deps.runFzf(cardArgs(card), actionLines());
     const choice = parseChoice(output);
     if (choice === "quit") break;
     counts[choice]++;
@@ -239,10 +251,16 @@ export async function review(deps: CliDeps): Promise<string> {
       message = `Skipped the ${proposal.skill} proposal.`;
       continue;
     }
+    const waiting: { close?: () => Promise<void> } = {};
+    const showWaiting = (holder: string) => {
+      waiting.close = deps.openFzf(waitingArgs({ ...card, message: "" }), waitingLine(holder));
+    };
     try {
-      message = await act(choice, proposal, deps);
+      message = await act(choice, proposal, deps, showWaiting);
     } catch (error) {
       message = `Failed to ${choice} the ${proposal.skill} proposal: ${errorMessage(error)}`;
+    } finally {
+      await waiting.close?.();
     }
     if (choice === "comment") index--;
   }
@@ -307,6 +325,18 @@ export function defaultCliDeps(env: Record<string, string | undefined> = process
     editComment: editInEditor,
     terminalRows: () => process.stdout.rows || process.stderr.rows || 40,
     runFzf: (args, input) => spawnSync("fzf", args, { input, stdio: ["pipe", "pipe", "inherit"], env: childEnv, encoding: "utf8" }).stdout ?? "",
+    openFzf: (args, input) => {
+      const child = spawn("fzf", args, { stdio: ["pipe", "ignore", "inherit"], env: childEnv });
+      child.stdin.end(input);
+      const exited = new Promise<void>((resolve) => {
+        child.once("exit", () => resolve());
+        child.once("error", () => resolve());
+      });
+      return async () => {
+        if (child.exitCode === null && child.signalCode === null) child.kill("SIGTERM");
+        await exited;
+      };
+    },
   };
 }
 

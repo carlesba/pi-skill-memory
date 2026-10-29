@@ -79,5 +79,5 @@ export async function redescribe(
     return ["Topic | Before | After", "--- | --- | ---", ...changes.map((change) =>
       `${cell(change.topic.name)} | ${cell(change.topic.description)} | ${cell(change.description)}`),
     options.dryRun ? "Dry run: no descriptions written." : `Redescribed ${changed.length} topic(s).`].join("\n");
-  });
+  }, { holder: "redescribe" });
 }

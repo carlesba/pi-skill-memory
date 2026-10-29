@@ -31,7 +31,11 @@ export interface LockOptions {
   now?: () => number;
   isAlive?: (pid: number) => boolean;
   sleep?: (ms: number) => Promise<void>;
+  holder?: string;
+  onWait?: (holder: string) => void;
 }
+
+export const UNKNOWN_HOLDER = "a background memory job";
 
 export class LockTimeoutError extends Error {}
 
@@ -39,6 +43,7 @@ interface LockContent {
   pid: number;
   ts: string;
   token: string;
+  holder?: string;
 }
 
 export function processAlive(pid: number): boolean {
@@ -66,7 +71,12 @@ function parseLock(raw: string): LockContent | null {
   try {
     const value = JSON.parse(raw) as Partial<LockContent>;
     if (typeof value.pid !== "number" || typeof value.ts !== "string") return null;
-    return { pid: value.pid, ts: value.ts, token: typeof value.token === "string" ? value.token : "" };
+    return {
+      pid: value.pid,
+      ts: value.ts,
+      token: typeof value.token === "string" ? value.token : "",
+      ...(typeof value.holder === "string" && value.holder !== "" ? { holder: value.holder } : {}),
+    };
   } catch {
     return null;
   }
@@ -140,13 +150,15 @@ export async function acquireLock(dir: string, options: LockOptions = {}): Promi
   const sleep = options.sleep ?? ((ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms)));
   const path = lockPath(dir);
   const token = randomUUID();
+  const holder = options.holder ? { holder: options.holder } : {};
   const deadline = now() + timeoutMs;
+  let announcedWait = false;
   mkdirSync(dir, { recursive: true });
   for (;;) {
     try {
-      writeFileSync(path, JSON.stringify({ pid, ts: new Date(now()).toISOString(), token }), { flag: "wx" });
+      writeFileSync(path, JSON.stringify({ pid, ts: new Date(now()).toISOString(), token, ...holder }), { flag: "wx" });
       const stopHeartbeat = schedule(
-        () => refreshLock(path, { pid, ts: new Date(now()).toISOString(), token }),
+        () => refreshLock(path, { pid, ts: new Date(now()).toISOString(), token, ...holder }),
         heartbeatMs,
       );
       return () => {
@@ -163,6 +175,10 @@ export async function acquireLock(dir: string, options: LockOptions = {}): Promi
       continue;
     }
     if (now() >= deadline) throw new LockTimeoutError(`timed out waiting for ${path}`);
+    if (!announcedWait) {
+      announcedWait = true;
+      options.onWait?.((existing === null ? null : parseLock(existing))?.holder ?? UNKNOWN_HOLDER);
+    }
     await sleep(pollMs);
   }
 }
